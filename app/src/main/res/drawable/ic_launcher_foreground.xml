@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Smart Glasses Frame -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F8FAFC"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M24,48 C24,43 28,40 33,40 L43,40 C47,40 50,43 50,48 L50,56 C50,62 46,66 40,66 L34,66 C28,66 24,62 24,56 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F8FAFC"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M58,48 C58,43 61,40 65,40 L75,40 C80,40 84,43 84,48 L84,56 C84,62 80,66 74,66 L68,66 C62,66 58,62 58,56 Z" />
+    <!-- Bridge -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#F8FAFC"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:pathData="M50,49 C52,47 56,47 58,49" />
+    <!-- AI Camera / Status Accent -->
+    <path
+        android:fillColor="#F97316"
+        android:pathData="M31,45 m-2.5,0 a2.5,2.5 0 1,0 5,0 a2.5,2.5 0 1,0 -5,0" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M71,53 m-4,0 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0" />
+</vector>

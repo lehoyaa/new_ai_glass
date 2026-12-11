@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="glasses_temp" path="glasses_tmp/" />
+    <files-path name="glasses_media" path="glasses_media/" />
+    <files-path name="opus_debug" path="opus_debug/" />
+</paths>

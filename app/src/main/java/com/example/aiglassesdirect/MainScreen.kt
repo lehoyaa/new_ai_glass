@@ -1,0 +1,411 @@
+package com.example.aiglassesdirect
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.PermissionRequest
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+
+@SuppressLint("SetJavaScriptEnabled")
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MainScreen(service: GeminiGlassService?) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val requiredPermissions = remember {
+        buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_SCAN)
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
+            add(Manifest.permission.CAMERA)
+            add(Manifest.permission.RECORD_AUDIO)
+        }.toTypedArray()
+    }
+
+    var selectedTab by remember { mutableIntStateOf(0) } // 0 = AI Workbench WebView, 1 = Native BLE DZZ
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var permissionStatus by remember { mutableStateOf("Android 12+ BLE · 카메라 · 마이크 · 근처 Wi-Fi 권한을 허용해 주세요.") }
+    val permLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val denied = grants.filterValues { !it }.keys
+        permissionStatus = if (denied.isEmpty()) "필수 권한이 모두 허용되었습니다."
+        else "미허용 권한: ${denied.joinToString { it.substringAfterLast('.') }} (앱 설정에서 허용 가능)"
+        service?.promoteToForegroundIfPermitted()
+    }
+
+    LaunchedEffect(Unit) {
+        permLauncher.launch(requiredPermissions)
+    }
+
+    BackHandler(enabled = selectedTab == 0 && webViewRef?.canGoBack() == true) {
+        webViewRef?.goBack()
+    }
+
+    val uiState by (service?.bleManager?.state ?: MutableStateFlow(GlassUiState())).collectAsStateWithLifecycle()
+    val scanned by (service?.bleManager?.scannedDevices ?: MutableStateFlow(emptyList())).collectAsStateWithLifecycle()
+    val logs by (service?.bleManager?.packetLogs ?: MutableStateFlow(emptyList())).collectAsStateWithLifecycle()
+    val opusState by (service?.opusPipeline?.state ?: MutableStateFlow(OpusPipelineState.Idle)).collectAsStateWithLifecycle()
+    val opusFrames by (service?.opusPipeline?.frameCount ?: MutableStateFlow(0)).collectAsStateWithLifecycle()
+    val geminiReply by (service?.lastGeminiReply ?: MutableStateFlow("")).collectAsStateWithLifecycle()
+
+    var apiKeyInput by remember(service) { mutableStateOf(service?.getGeminiApiKey().orEmpty()) }
+    var voicePrompt by remember { mutableStateOf("눈앞에 보이는 내용을 한 문장으로 설명해 줘") }
+    var expShutterMute by remember { mutableStateOf(false) }
+    var expLedOn by remember { mutableStateOf(true) }
+    var customCmd by remember { mutableStateOf("4622") }
+    var customHex by remember { mutableStateOf("01 01") }
+
+    Scaffold(
+        topBar = {
+            if (selectedTab == 1) {
+                TopAppBar(
+                    title = { Text("Hoyas Direct AI · BLE 제어", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
+                    actions = {
+                        TextButton(onClick = { service?.bleManager?.setDemoMode(!uiState.demoMode) }) {
+                            Text(if (uiState.demoMode) "데모 ON" else "데모 모드")
+                        }
+                    },
+                )
+            }
+        },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Filled.Language, contentDescription = "AI 워크벤치") },
+                    label = { Text("AI 워크벤치") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Filled.Bluetooth, contentDescription = "네이티브 BLE") },
+                    label = { Text("네이티브 BLE 제어") },
+                )
+                if (selectedTab == 0) {
+                    NavigationBarItem(
+                        selected = false,
+                        onClick = { webViewRef?.reload() },
+                        icon = { Icon(Icons.Filled.Refresh, contentDescription = "새로고침") },
+                        label = { Text("새로고침") },
+                    )
+                }
+            }
+        },
+    ) { padding ->
+        if (selectedTab == 0) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding),
+            ) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.databaseEnabled = true
+                            settings.allowFileAccess = true
+                            settings.allowContentAccess = true
+                            settings.mediaPlaybackRequiresUserGesture = false
+                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                            settings.setGeolocationEnabled(true)
+                            // Remove "; wv" token so Google Sign-In works smoothly inside WebView
+                            settings.userAgentString = settings.userAgentString.replace("; wv", "")
+                            runCatching {
+                                CookieManager.getInstance().setAcceptCookie(true)
+                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            }
+                            webViewClient = WebViewClient()
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onPermissionRequest(request: PermissionRequest) {
+                                    runCatching { request.grant(request.resources) }
+                                }
+
+                                override fun onGeolocationPermissionsShowPrompt(
+                                    origin: String,
+                                    callback: GeolocationPermissions.Callback,
+                                ) {
+                                    callback.invoke(origin, true, false)
+                                }
+                            }
+                            loadUrl(DirectDeviceConfig.DEFAULT_WEB_APP_URL)
+                            webViewRef = this
+                        }
+                    },
+                )
+            }
+        } else {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(vertical = 12.dp),
+        ) {
+            // 1. Android 12+ Permissions & App Settings Deep Link
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("1. 권한 설정 (Android 12+)", fontWeight = FontWeight.Bold)
+                        Text(permissionStatus, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { permLauncher.launch(requiredPermissions) }) {
+                                Text("권한 요청")
+                            }
+                            OutlinedButton(onClick = {
+                                val intent = Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.fromParts("package", context.packageName, null),
+                                )
+                                context.startActivity(intent)
+                            }) {
+                                Text("앱 설정 열기")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. BLE GATT (fa00/ea02/ea01) Status & Scan
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("2. BLE 연결 상태 (fa00 / ea02 / ea01 · 0xED)", fontWeight = FontWeight.Bold)
+                        Text(
+                            "상태: ${if (uiState.ready) "READY" else if (uiState.connected) "CONNECTED" else "DISCONNECTED"} | MTU: ${uiState.mtuPayload}B",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                        )
+                        Text(
+                            "FW: ${uiState.firmwareInfo?.version ?: "-"} | 배터리: ${uiState.batteryInfo?.level ?: "-"}% | 미동기화: P${uiState.mediaChanges?.photos ?: 0}/V${uiState.mediaChanges?.videos ?: 0}/A${uiState.mediaChanges?.records ?: 0}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                        )
+                        Text("Opus: $opusState ($opusFrames frames) | ${uiState.lastNote}", fontSize = 12.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                if (uiState.scanning) service?.bleManager?.stopScan()
+                                else service?.bleManager?.startScan()
+                            }) {
+                                Text(if (uiState.scanning) "스캔 중지" else "글래스 스캔")
+                            }
+                            OutlinedButton(onClick = { service?.bleManager?.setDemoMode(!uiState.demoMode) }) {
+                                Text(if (uiState.demoMode) "데모 종료" else "시뮬레이션 시작")
+                            }
+                            if (uiState.connected) {
+                                OutlinedButton(onClick = { service?.bleManager?.disconnect() }) {
+                                    Text("해제")
+                                }
+                            }
+                        }
+                        scanned.take(4).forEach { dev ->
+                            OutlinedButton(
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = { dev.device?.let { service?.bleManager?.connect(it) } },
+                            ) {
+                                Text("${dev.name} (${dev.address}) ${dev.rssi}dBm" + (dev.classicMac?.let { " · BT $it" } ?: ""))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Wi-Fi Media Sync & Gemini AI Q&A
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("3. Allwinner Wi-Fi 동기화 & Gemini AI", fontWeight = FontWeight.Bold)
+                        OutlinedTextField(
+                            value = apiKeyInput,
+                            onValueChange = { apiKeyInput = it; service?.saveGeminiApiKey(it) },
+                            label = { Text("Gemini API 키 (EncryptedSharedPreferences)") },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
+                        )
+                        OutlinedTextField(
+                            value = voicePrompt,
+                            onValueChange = { voicePrompt = it },
+                            label = { Text("음성/비전 질의 테스트") },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { scope.launch { service?.wifiSyncClient?.requestEnterWifiMode() } }) {
+                                Text("Wi-Fi AP(5121)")
+                            }
+                            Button(onClick = { scope.launch { service?.askGemini(voicePrompt) } }) {
+                                Text("Gemini 질의")
+                            }
+                            OutlinedButton(onClick = { service?.bleManager?.simulateVisualQaMultiPacket() }) {
+                                Text("VisualQA 테스트")
+                            }
+                        }
+                        Text(geminiReply, fontSize = 13.sp)
+                    }
+                }
+            }
+
+            // 4. Experimental Shutter / LED Control & Hardware Command Slots
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("4. 실험적 셔터음 · LED 제어 및 명령 실험 슬롯", fontWeight = FontWeight.Bold)
+                        Text(
+                            "현재 DZZ v1.2.0 분석 기준 셔터음/LED 전용 플래그는 미확정 상태입니다. 실기기 패킷 확인 시 아래 슬롯에 즉시 연결하세요.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("셔터음 무음 (실험 슬롯 · TestSpeaker 4872)", fontSize = 13.sp)
+                            Switch(checked = expShutterMute, onCheckedChange = {
+                                expShutterMute = it
+                                scope.launch {
+                                    service?.bleManager?.sendCommand(
+                                        KeyCommand.TEST_SPEAKER,
+                                        byteArrayOf(if (it) 0 else 1),
+                                        "[실험] 셔터음 ${if (it) "무음(0)" else "활성(1)"}",
+                                    )
+                                }
+                            })
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("촬영 LED 표시등 (실험 슬롯 · TestFlashlight 4875)", fontSize = 13.sp)
+                            Switch(checked = expLedOn, onCheckedChange = {
+                                expLedOn = it
+                                scope.launch {
+                                    service?.bleManager?.sendCommand(
+                                        KeyCommand.TEST_FLASHLIGHT,
+                                        byteArrayOf(if (it) 1 else 0),
+                                        "[실험] LED ${if (it) "ON(1)" else "OFF(0)"}",
+                                    )
+                                }
+                            })
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = {
+                                scope.launch {
+                                    service?.bleManager?.sendCommand(
+                                        KeyCommand.SET_MEDIA_TRIGGER,
+                                        DzzPayloads.encodeSetMediaTrigger(MediaTaskType.Photo, true),
+                                        "SetMediaTrigger(4622) Photo",
+                                    )
+                                }
+                            }) { Text("사진(4622)") }
+                            OutlinedButton(onClick = {
+                                scope.launch { service?.bleManager?.sendCommand(KeyCommand.TEST_SPEAKER, byteArrayOf(1)) }
+                            }) { Text("스피커(4872)") }
+                            OutlinedButton(onClick = {
+                                scope.launch { service?.bleManager?.sendCommand(KeyCommand.TEST_FLASHLIGHT, byteArrayOf(1)) }
+                            }) { Text("플래시(4875)") }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = customCmd,
+                                onValueChange = { customCmd = it },
+                                label = { Text("Cmd ID") },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true,
+                            )
+                            OutlinedTextField(
+                                value = customHex,
+                                onValueChange = { customHex = it },
+                                label = { Text("Hex Payload") },
+                                modifier = Modifier.weight(1.5f),
+                                singleLine = true,
+                            )
+                            Button(onClick = {
+                                val id = customCmd.toIntOrNull() ?: return@Button
+                                scope.launch {
+                                    service?.bleManager?.sendCommand(id, customHex.hexToByteArray(), "Custom($id)")
+                                }
+                            }) { Text("송신") }
+                        }
+                    }
+                }
+            }
+
+            // 5. Live 0xED Packet / Log Viewer
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("5. 실시간 0xED 패킷 / 로그 뷰어 (${logs.size})", fontWeight = FontWeight.Bold)
+                    TextButton(onClick = { service?.bleManager?.clearLogs() }) { Text("지우기") }
+                }
+            }
+
+            items(logs) { log ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF0F172A), RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                ) {
+                    Text(
+                        "${log.timestamp} [${log.direction}] ${log.commandName}(${log.keyCommand}) idx=${log.index} flag=0x${"%02X".format(log.flag)} crc=0x${"%02X".format(log.crc8)} ${if (log.crcValid) "OK" else "ERR"}",
+                        color = Color(0xFF93C5FD),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                    )
+                    Text(log.summary, color = Color.White, fontSize = 12.sp)
+                    Text(log.hex, color = Color(0xFF94A3B8), fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                }
+            }
+        }
+        }
+    }
+}
