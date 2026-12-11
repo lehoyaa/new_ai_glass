@@ -38,6 +38,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 @SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalMaterial3Api::class)
@@ -63,6 +64,7 @@ fun MainScreen(service: GeminiGlassService?) {
     }
 
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = AI Workbench WebView, 1 = Native BLE DZZ
+    var showBlePicker by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var permissionStatus by remember { mutableStateOf("Android 12+ BLE · 카메라 · 마이크 · 근처 Wi-Fi 권한을 허용해 주세요.") }
     val permLauncher = rememberLauncherForActivityResult(
@@ -78,11 +80,14 @@ fun MainScreen(service: GeminiGlassService?) {
         permLauncher.launch(requiredPermissions)
     }
 
-    BackHandler(enabled = selectedTab == 1 || (selectedTab == 0 && webViewRef?.canGoBack() == true)) {
-        if (selectedTab == 1) {
-            selectedTab = 0
-        } else {
-            webViewRef?.goBack()
+    BackHandler(enabled = showBlePicker || selectedTab == 1 || (selectedTab == 0 && webViewRef?.canGoBack() == true)) {
+        when {
+            showBlePicker -> {
+                showBlePicker = false
+                service?.bleManager?.stopScan()
+            }
+            selectedTab == 1 -> selectedTab = 0
+            else -> webViewRef?.goBack()
         }
     }
 
@@ -92,6 +97,59 @@ fun MainScreen(service: GeminiGlassService?) {
     val opusState by (service?.opusPipeline?.state ?: MutableStateFlow(OpusPipelineState.Idle)).collectAsStateWithLifecycle()
     val opusFrames by (service?.opusPipeline?.frameCount ?: MutableStateFlow(0)).collectAsStateWithLifecycle()
     val geminiReply by (service?.lastGeminiReply ?: MutableStateFlow("")).collectAsStateWithLifecycle()
+
+    fun pushNativeBleStateToWeb(targetWebView: WebView?) {
+        val wv = targetWebView ?: return
+        val payload = JSONObject().apply {
+            put("connected", uiState.connected)
+            put("ready", uiState.ready)
+            put("scanning", uiState.scanning)
+            put("demoMode", uiState.demoMode)
+            put("deviceName", uiState.deviceName)
+            put("mtuPayload", uiState.mtuPayload)
+            put("lastNote", uiState.lastNote)
+            uiState.batteryInfo?.let {
+                put("batteryLevel", it.level)
+                put("batteryState", it.state)
+            }
+            uiState.firmwareInfo?.let {
+                put("firmwareVersion", it.version)
+            }
+            uiState.mediaChanges?.let {
+                put("mediaPhotos", it.photos)
+                put("mediaVideos", it.videos)
+                put("mediaRecords", it.records)
+            }
+            logs.firstOrNull()?.let { latest ->
+                put(
+                    "latestLog",
+                    JSONObject().apply {
+                        put("timestamp", latest.timestamp)
+                        put("direction", latest.direction)
+                        put("keyCommand", latest.keyCommand)
+                        put("commandName", latest.commandName)
+                        put("index", latest.index)
+                        put("flag", latest.flag)
+                        put("crc8", latest.crc8)
+                        put("crcValid", latest.crcValid)
+                        put("packetCount", latest.packetCount)
+                        put("hex", latest.hex)
+                        put("summary", latest.summary)
+                    },
+                )
+            }
+        }
+        wv.post {
+            wv.evaluateJavascript(
+                "window.__onHoyasNativeBleState && window.__onHoyasNativeBleState($payload);",
+                null,
+            )
+        }
+    }
+
+    LaunchedEffect(uiState, logs, webViewRef) {
+        pushNativeBleStateToWeb(webViewRef)
+    }
 
     var apiKeyInput by remember(service) { mutableStateOf(service?.getGeminiApiKey().orEmpty()) }
     var voicePrompt by remember { mutableStateOf("눈앞에 보이는 내용을 한 문장으로 설명해 줘") }
@@ -120,9 +178,9 @@ fun MainScreen(service: GeminiGlassService?) {
                     settings.mediaPlaybackRequiresUserGesture = false
                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                     settings.setGeolocationEnabled(true)
-                    // Remove "; wv" token and mark as HoyasDirectAIApk so web UI hides redundant install/ZIP buttons
+                    // Remove "; wv" token and mark as HoyasDirectAIApk so web UI uses Native Android BLE bridge
                     settings.userAgentString =
-                        settings.userAgentString.replace("; wv", "") + " HoyasDirectAIApk/1.4.0"
+                        settings.userAgentString.replace("; wv", "") + " HoyasDirectAIApk/1.5.0"
                     runCatching {
                         CookieManager.getInstance().setAcceptCookie(true)
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
@@ -130,8 +188,55 @@ fun MainScreen(service: GeminiGlassService?) {
                     addJavascriptInterface(
                         object {
                             @JavascriptInterface
+                            fun isNativeBleAvailable(): Boolean = true
+
+                            @JavascriptInterface
                             fun openNativeBle() {
                                 post { selectedTab = 1 }
+                            }
+
+                            @JavascriptInterface
+                            fun openBlePicker() {
+                                post {
+                                    permLauncher.launch(requiredPermissions)
+                                    showBlePicker = true
+                                    service?.bleManager?.startScan()
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun startBleScan() {
+                                post { service?.bleManager?.startScan() }
+                            }
+
+                            @JavascriptInterface
+                            fun stopBleScan() {
+                                post { service?.bleManager?.stopScan() }
+                            }
+
+                            @JavascriptInterface
+                            fun disconnectBle() {
+                                post { service?.bleManager?.disconnect() }
+                            }
+
+                            @JavascriptInterface
+                            fun sendBleCommandHex(keyCommand: Int, payloadHex: String, summary: String) {
+                                post {
+                                    scope.launch {
+                                        service?.bleManager?.sendCommand(
+                                            keyCommand,
+                                            payloadHex.hexToByteArray(),
+                                            summary.ifBlank { null },
+                                        )
+                                    }
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun requestWifiSync() {
+                                post {
+                                    scope.launch { service?.wifiSyncClient?.requestEnterWifiMode() }
+                                }
                             }
 
                             @JavascriptInterface
@@ -140,11 +245,16 @@ fun MainScreen(service: GeminiGlassService?) {
                             }
 
                             @JavascriptInterface
-                            fun getAppVersion(): String = "1.4.0"
+                            fun getAppVersion(): String = "1.5.0"
                         },
                         "HoyasNativeAndroid",
                     )
-                    webViewClient = WebViewClient()
+                    webViewClient = object : WebViewClient() {
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            super.onPageFinished(view, url)
+                            pushNativeBleStateToWeb(view)
+                        }
+                    }
                     webChromeClient = object : WebChromeClient() {
                         override fun onPermissionRequest(request: PermissionRequest) {
                             runCatching { request.grant(request.resources) }
@@ -162,6 +272,100 @@ fun MainScreen(service: GeminiGlassService?) {
                 }
             },
         )
+
+        if (showBlePicker) {
+            AlertDialog(
+                onDismissRequest = {
+                    showBlePicker = false
+                    service?.bleManager?.stopScan()
+                },
+                title = {
+                    Text(
+                        "네이티브 Android BLE 안경 연결",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            if (uiState.connected) "현재 연결됨: ${uiState.deviceName} (${uiState.lastNote})"
+                            else if (uiState.scanning) "주변 BLE 스마트 안경 스캔 중... (${scanned.size}개 발견)"
+                            else uiState.lastNote,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (scanned.isEmpty()) {
+                            Text(
+                                "안경 전원을 켜고 블루투스·위치 권한을 허용한 뒤 잠시 기다려 주세요.",
+                                fontSize = 12.sp,
+                            )
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier.heightIn(max = 260.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                items(scanned.take(12)) { dev ->
+                                    OutlinedButton(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        onClick = {
+                                            dev.device?.let { target ->
+                                                service?.bleManager?.connect(target)
+                                                showBlePicker = false
+                                            }
+                                        },
+                                    ) {
+                                        Column(Modifier.fillMaxWidth()) {
+                                            Text(
+                                                dev.name,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 13.sp,
+                                            )
+                                            Text(
+                                                "${dev.address} · ${dev.rssi}dBm" + (dev.classicMac?.let { " · BT $it" } ?: ""),
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            if (uiState.scanning) service?.bleManager?.stopScan()
+                            else service?.bleManager?.startScan()
+                        },
+                    ) {
+                        Text(if (uiState.scanning) "스캔 중지" else "다시 스캔")
+                    }
+                },
+                dismissButton = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(
+                            onClick = {
+                                showBlePicker = false
+                                service?.bleManager?.stopScan()
+                                selectedTab = 1
+                            },
+                        ) {
+                            Text("BLE 상세")
+                        }
+                        TextButton(
+                            onClick = {
+                                showBlePicker = false
+                                service?.bleManager?.stopScan()
+                            },
+                        ) {
+                            Text("닫기")
+                        }
+                    }
+                },
+            )
+        }
 
         if (selectedTab == 1) {
             Scaffold(

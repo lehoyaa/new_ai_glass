@@ -38,5 +38,5 @@ object DirectDeviceConfig {
     const val WAKE_WORDS_CSV = "Hey Glasses, Hey Cyan"
 
     // Hosted Hoyas Direct AI Glasses Web Workbench URL (auto-synced from active app origin)
-    const val DEFAULT_WEB_APP_URL = "https://ais-dev-pksi3hsikjvw6qx5k5srr6-69735596577.asia-southeast1.run.app"
+    const val DEFAULT_WEB_APP_URL = "https://ais-pre-pksi3hsikjvw6qx5k5srr6-69735596577.asia-southeast1.run.app"
 }
