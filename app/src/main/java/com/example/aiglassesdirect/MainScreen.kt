@@ -2,14 +2,18 @@ package com.example.aiglassesdirect
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Base64
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -40,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -70,6 +75,29 @@ fun MainScreen(service: GeminiGlassService?) {
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = AI Workbench WebView, 1 = Native BLE DZZ
     var showBlePicker by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var autoWifiSyncTriggered by remember { mutableStateOf(false) }
+    var pendingFilePathCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    val fileChooserLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val cb = pendingFilePathCallback
+        pendingFilePathCallback = null
+        if (cb != null) {
+            val uris = mutableListOf<Uri>()
+            if (result.resultCode == Activity.RESULT_OK) {
+                val data = result.data
+                val clip = data?.clipData
+                if (clip != null) {
+                    for (i in 0 until clip.itemCount) {
+                        clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                    }
+                } else {
+                    data?.data?.let { uris.add(it) }
+                }
+            }
+            cb.onReceiveValue(if (uris.isNotEmpty()) uris.toTypedArray() else null)
+        }
+    }
     var permissionStatus by remember { mutableStateOf("Android 12+ BLE · 카메라 · 마이크 · 근처 Wi-Fi 권한을 허용해 주세요.") }
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -78,10 +106,27 @@ fun MainScreen(service: GeminiGlassService?) {
         permissionStatus = if (denied.isEmpty()) "필수 권한이 모두 허용되었습니다."
         else "미허용 권한: ${denied.joinToString { it.substringAfterLast('.') }} (앱 설정에서 허용 가능)"
         service?.promoteToForegroundIfPermitted()
+        // Auto-connect AI glasses immediately once permissions are handled
+        service?.bleManager?.autoConnectOnLaunch()
+        // Notify WebView so voice command standby starts right after mic permission is granted
+        webViewRef?.post {
+            webViewRef?.evaluateJavascript(
+                "window.__onHoyasPermissionsGranted && window.__onHoyasPermissionsGranted();",
+                null,
+            )
+        }
     }
 
     LaunchedEffect(Unit) {
         permLauncher.launch(requiredPermissions)
+    }
+
+    // Also attempt automatic BLE connection as soon as GeminiGlassService binds
+    LaunchedEffect(service) {
+        if (service != null) {
+            delay(600L)
+            service.bleManager.autoConnectOnLaunch()
+        }
     }
 
     BackHandler(enabled = showBlePicker || selectedTab == 1 || (selectedTab == 0 && webViewRef?.canGoBack() == true)) {
@@ -106,6 +151,8 @@ fun MainScreen(service: GeminiGlassService?) {
         val wv = targetWebView ?: return
         val payload = JSONObject().apply {
             put("connected", uiState.connected)
+            put("writable", uiState.writable)
+            put("protocol", uiState.protocol)
             put("ready", uiState.ready)
             put("scanning", uiState.scanning)
             put("demoMode", uiState.demoMode)
@@ -123,6 +170,11 @@ fun MainScreen(service: GeminiGlassService?) {
                 put("mediaPhotos", it.photos)
                 put("mediaVideos", it.videos)
                 put("mediaRecords", it.records)
+            }
+            uiState.mediaServiceInfo?.let {
+                put("mediaHost", it.host)
+                put("mediaPort", it.port)
+                put("mediaUrl", it.rawUrl)
             }
             logs.firstOrNull()?.let { latest ->
                 put(
@@ -151,8 +203,121 @@ fun MainScreen(service: GeminiGlassService?) {
         }
     }
 
+    fun runNativeWifiSyncForWeb(
+        hostsCsv: String,
+        port: Int,
+        ssid: String,
+        password: String,
+        autoBindWifi: Boolean,
+    ) {
+        val svc = service ?: return
+        scope.launch {
+            val summary = svc.wifiSyncClient.syncMediaForWeb(
+                hostsCsv = hostsCsv,
+                port = port,
+                ssid = ssid,
+                password = password,
+                autoBindWifi = autoBindWifi,
+            ) { item ->
+                val itemJson = JSONObject().apply {
+                    put("filename", item.filename)
+                    put("kind", item.kind)
+                    put("mimeType", item.mimeType)
+                    put("dataUrl", item.dataUrl)
+                    put("host", item.host)
+                }
+                webViewRef?.post {
+                    webViewRef?.evaluateJavascript(
+                        "window.__onHoyasNativeWifiSyncItem && window.__onHoyasNativeWifiSyncItem($itemJson);",
+                        null,
+                    )
+                }
+            }
+            val doneJson = JSONObject().apply {
+                put("ok", summary.ok)
+                put("host", summary.host)
+                put("totalFound", summary.totalFound)
+                put("importedCount", summary.importedCount)
+                put("message", summary.message)
+            }
+            webViewRef?.post {
+                webViewRef?.evaluateJavascript(
+                    "window.__onHoyasNativeWifiSyncDone && window.__onHoyasNativeWifiSyncDone($doneJson);",
+                    null,
+                )
+            }
+        }
+    }
+
     LaunchedEffect(uiState, logs, webViewRef) {
         pushNativeBleStateToWeb(webViewRef)
+    }
+
+    // Forward BLE IntentImageData(4619) snapshots straight into WebView Album
+    LaunchedEffect(service, webViewRef) {
+        val svc = service ?: return@LaunchedEffect
+        svc.bleManager.incomingAiEvents.collect { (_, img) ->
+            if (img != null && img.data.isNotEmpty()) {
+                val mime = if (img.format == 1) "image/png" else "image/jpeg"
+                val b64 = Base64.encodeToString(img.data, Base64.NO_WRAP)
+                val imgJson = JSONObject().apply {
+                    put("dataUrl", "data:$mime;base64,$b64")
+                    put("mimeType", mime)
+                    put("width", img.width)
+                    put("height", img.height)
+                    put("imageSize", img.imageSize)
+                }
+                webViewRef?.post {
+                    webViewRef?.evaluateJavascript(
+                        "window.__onHoyasNativeBleImage && window.__onHoyasNativeBleImage($imgJson);",
+                        null,
+                    )
+                }
+            }
+        }
+    }
+
+    // Forward background wake-word hits ("하이호", "하이찬", etc.) to WebView to activate voice mode on demand
+    LaunchedEffect(service, webViewRef) {
+        val svc = service ?: return@LaunchedEffect
+        svc.wakeWordManager.wakeWordHits.collect { hit ->
+            val qWake = JSONObject.quote(hit.matchedWake)
+            val qText = JSONObject.quote(hit.transcript)
+            webViewRef?.post {
+                webViewRef?.evaluateJavascript(
+                    "window.__onHoyasWakeWordDetected && window.__onHoyasWakeWordDetected($qWake, $qText);",
+                    null,
+                )
+            }
+        }
+    }
+
+    // Sync background wake-word standby status badge to WebView
+    LaunchedEffect(service, webViewRef) {
+        val svc = service ?: return@LaunchedEffect
+        svc.wakeWordManager.standbyActive.collect { active ->
+            webViewRef?.post {
+                webViewRef?.evaluateJavascript(
+                    "window.__onHoyasWakeStandbyState && window.__onHoyasWakeStandbyState($active);",
+                    null,
+                )
+            }
+        }
+    }
+
+    // Auto-connect Wi-Fi AP & sync photos once after BLE connects on startup
+    LaunchedEffect(uiState.connected, uiState.ready, service, webViewRef) {
+        if (service != null && webViewRef != null && uiState.connected && !autoWifiSyncTriggered) {
+            autoWifiSyncTriggered = true
+            delay(if (uiState.ready) 1_200L else 3_500L)
+            runNativeWifiSyncForWeb(
+                hostsCsv = DirectDeviceConfig.DEFAULT_GATEWAY_IP,
+                port = DirectDeviceConfig.DEFAULT_HTTP_PORT,
+                ssid = DirectDeviceConfig.DEFAULT_WIFI_SSID,
+                password = DirectDeviceConfig.DEFAULT_WIFI_PASSWORD,
+                autoBindWifi = true,
+            )
+        }
     }
 
     var apiKeyInput by remember(service) { mutableStateOf(service?.getGeminiApiKey().orEmpty()) }
@@ -197,7 +362,7 @@ fun MainScreen(service: GeminiGlassService?) {
                     settings.setGeolocationEnabled(true)
                     // Remove "; wv" token and mark as HoyasDirectAIApk so web UI uses Native Android BLE bridge
                     settings.userAgentString =
-                        settings.userAgentString.replace("; wv", "") + " HoyasDirectAIApk/1.6.0"
+                        settings.userAgentString.replace("; wv", "") + " HoyasDirectAIApk/1.7.3"
                     runCatching {
                         CookieManager.getInstance().setAcceptCookie(true)
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
@@ -210,6 +375,11 @@ fun MainScreen(service: GeminiGlassService?) {
                             @JavascriptInterface
                             fun openNativeBle() {
                                 post { selectedTab = 1 }
+                            }
+
+                            @JavascriptInterface
+                            fun autoConnectGlasses() {
+                                post { service?.bleManager?.autoConnectOnLaunch() }
                             }
 
                             @JavascriptInterface
@@ -250,9 +420,99 @@ fun MainScreen(service: GeminiGlassService?) {
                             }
 
                             @JavascriptInterface
+                            fun sendRawBytesHex(hexString: String, summary: String) {
+                                post {
+                                    scope.launch {
+                                        service?.bleManager?.sendRawBytes(
+                                            hexString.hexToByteArray(),
+                                            summary.ifBlank { null },
+                                        )
+                                    }
+                                }
+                            }
+
+                            @JavascriptInterface
                             fun requestWifiSync() {
                                 post {
                                     scope.launch { service?.wifiSyncClient?.requestEnterWifiMode() }
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun syncWifiMediaNow(
+                                hostsCsv: String,
+                                port: Int,
+                                ssid: String,
+                                password: String,
+                                autoBindWifi: Boolean,
+                            ) {
+                                post {
+                                    runNativeWifiSyncForWeb(
+                                        hostsCsv = hostsCsv.ifBlank { DirectDeviceConfig.DEFAULT_GATEWAY_IP },
+                                        port = if (port in 1..65535) port else DirectDeviceConfig.DEFAULT_HTTP_PORT,
+                                        ssid = ssid.ifBlank { DirectDeviceConfig.DEFAULT_WIFI_SSID },
+                                        password = password.ifBlank { DirectDeviceConfig.DEFAULT_WIFI_PASSWORD },
+                                        autoBindWifi = autoBindWifi,
+                                    )
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun startWakeWordStandby(wakeWordsJson: String) {
+                                post { service?.wakeWordManager?.startStandby(wakeWordsJson) }
+                            }
+
+                            @JavascriptInterface
+                            fun stopWakeWordStandby() {
+                                post { service?.wakeWordManager?.stopStandby() }
+                            }
+
+                            @JavascriptInterface
+                            fun setWakeWords(wakeWordsJson: String) {
+                                post { service?.wakeWordManager?.updateWakeWordsFromJson(wakeWordsJson) }
+                            }
+
+                            @JavascriptInterface
+                            fun isWakeWordStandbyActive(): Boolean =
+                                service?.wakeWordManager?.standbyActive?.value ?: false
+
+                            @JavascriptInterface
+                            fun openWifiSettings() {
+                                post {
+                                    runCatching {
+                                        val intent = Intent(Settings.Panel.ACTION_WIFI).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                        context.startActivity(intent)
+                                    }.onFailure {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(Settings.ACTION_WIFI_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun openGalleryFolder() {
+                                post {
+                                    runCatching {
+                                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                                            setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                        context.startActivity(intent)
+                                    }.onFailure {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(Intent.ACTION_GET_CONTENT).apply {
+                                                    type = "image/*"
+                                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                }
+                                            )
+                                        }
+                                    }
                                 }
                             }
 
@@ -275,7 +535,7 @@ fun MainScreen(service: GeminiGlassService?) {
                             }
 
                             @JavascriptInterface
-                            fun getAppVersion(): String = "1.6.0"
+                            fun getAppVersion(): String = "1.7.3"
                         },
                         "HoyasNativeAndroid",
                     )
@@ -339,6 +599,39 @@ fun MainScreen(service: GeminiGlassService?) {
                             callback: GeolocationPermissions.Callback,
                         ) {
                             callback.invoke(origin, true, false)
+                        }
+
+                        override fun onShowFileChooser(
+                            webView: WebView?,
+                            filePathCallback: ValueCallback<Array<Uri>>?,
+                            fileChooserParams: FileChooserParams?,
+                        ): Boolean {
+                            pendingFilePathCallback?.onReceiveValue(null)
+                            pendingFilePathCallback = filePathCallback
+                            val acceptTypes = fileChooserParams?.acceptTypes
+                                ?.map { it.trim() }
+                                ?.filter { it.isNotEmpty() }
+                                .orEmpty()
+                            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                                type = if (acceptTypes.size == 1 && acceptTypes.first().contains("/")) {
+                                    acceptTypes.first()
+                                } else {
+                                    "*/*"
+                                }
+                                if (acceptTypes.size > 1) {
+                                    putExtra(Intent.EXTRA_MIME_TYPES, acceptTypes.toTypedArray())
+                                }
+                            }
+                            return runCatching {
+                                fileChooserLauncher.launch(intent)
+                                true
+                            }.getOrElse {
+                                pendingFilePathCallback?.onReceiveValue(null)
+                                pendingFilePathCallback = null
+                                false
+                            }
                         }
                     }
                     loadUrl(entryUrl)

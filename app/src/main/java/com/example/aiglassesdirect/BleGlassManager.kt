@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.update
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 data class ScannedGlassDevice(
     val name: String,
@@ -48,6 +49,8 @@ data class PacketLogEntry(
 data class GlassUiState(
     val scanning: Boolean = false,
     val connected: Boolean = false,
+    val writable: Boolean = false,
+    val protocol: String = "dzz_0xed",
     val ready: Boolean = false,
     val demoMode: Boolean = false,
     val fotaInProgress: Boolean = false,
@@ -60,7 +63,7 @@ data class GlassUiState(
     val wifiOpenResult: WifiOpenResult? = null,
     val mediaServiceInfo: MediaServiceInfo? = null,
     val lastAiIntent: AiIntentType? = null,
-    val lastNote: String = "대기 중 — 스캔 또는 시뮬레이션 모드를 시작하세요.",
+    val lastNote: String = "대기 중 — AI 글래스 자동 연결 준비 중...",
 )
 
 /**
@@ -102,7 +105,28 @@ class BleGlassManager(
     private val _incomingAiEvents = MutableSharedFlow<Pair<AiIntentType?, IntentImageData?>>(extraBufferCapacity = 8)
     val incomingAiEvents: SharedFlow<Pair<AiIntentType?, IntentImageData?>> = _incomingAiEvents.asSharedFlow()
 
+    private val prefs = context.getSharedPreferences("hoyas_ble_prefs", Context.MODE_PRIVATE)
+    private var autoConnectOnScan = false
+    private var autoScanTimeoutJob: Job? = null
+
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.KOREA)
+
+    private fun isLikelyAiGlasses(name: String?, address: String?, hasYsInfo: Boolean, hasScanUuid: Boolean): Boolean {
+        if (hasYsInfo || hasScanUuid) return true
+        val savedMac = prefs.getString("last_glasses_mac", "").orEmpty()
+        if (savedMac.isNotBlank() && savedMac.equals(address, ignoreCase = true)) return true
+        val cfgMac = DirectDeviceConfig.DEVICE_MAC_ADDRESS
+        if (cfgMac.isNotBlank() && cfgMac.equals(address, ignoreCase = true)) return true
+        val lower = name.orEmpty().lowercase()
+        val modelPrefix = DirectDeviceConfig.DEVICE_MODEL_NAME.lowercase().substringBefore("_").substringBefore("-")
+        return lower.contains("aimb") ||
+            lower.contains("g10") ||
+            lower.contains("m88") ||
+            lower.contains("dzz") ||
+            lower.contains("cyan") ||
+            lower.contains("glass") ||
+            (modelPrefix.length >= 3 && lower.contains(modelPrefix))
+    }
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -112,6 +136,9 @@ class BleGlassManager(
             val ysInfo = ysBytes?.let { DzzPayloads.parseYsInfo(DirectDeviceConfig.MANUFACTURER_ID_YS_INFO, it) }
             val classicMac = ysInfo?.btMac ?: macBytes?.let { DzzPayloads.parseMac65535(it) }
             val name = result.device.name ?: record?.deviceName ?: "Unknown Glass"
+            val hasScanUuid = record?.serviceUuids?.any { p ->
+                p.uuid in DirectDeviceConfig.SCAN_SERVICE_UUIDS || p.uuid == DirectDeviceConfig.SERVICE_UUID
+            } == true
 
             val item = ScannedGlassDevice(
                 name = name,
@@ -124,6 +151,57 @@ class BleGlassManager(
             _scannedDevices.update { list ->
                 val filtered = list.filterNot { it.address == item.address }
                 (listOf(item) + filtered).sortedByDescending { it.rssi }
+            }
+
+            if (autoConnectOnScan && !_state.value.connected && gatt == null) {
+                if (isLikelyAiGlasses(name, result.device.address, ysInfo != null, hasScanUuid)) {
+                    autoConnectOnScan = false
+                    autoScanTimeoutJob?.cancel()
+                    connect(result.device)
+                }
+            }
+        }
+    }
+
+    fun autoConnectOnLaunch() {
+        if (_state.value.connected || gatt != null) return
+        val btAdapter = adapter ?: return
+        if (!btAdapter.isEnabled) {
+            _state.update { it.copy(lastNote = "블루투스가 꺼져 있습니다. 켜면 AI 글래스에 자동 연결됩니다.") }
+            return
+        }
+
+        // 1) Try last saved BLE glasses MAC or already-bonded AI glasses first
+        val savedMac = prefs.getString("last_glasses_mac", "").orEmpty()
+        val bondedMatch = runCatching {
+            btAdapter.bondedDevices?.firstOrNull { dev ->
+                isLikelyAiGlasses(dev.name, dev.address, false, false)
+            }
+        }.getOrNull()
+
+        val directTarget = runCatching {
+            when {
+                savedMac.isNotBlank() -> btAdapter.getRemoteDevice(savedMac)
+                bondedMatch != null -> bondedMatch
+                else -> null
+            }
+        }.getOrNull()
+
+        // 2) Start silent 12s auto-connect scan (finds BLE address even if Classic BT MAC differs)
+        autoConnectOnScan = true
+        startScan()
+        autoScanTimeoutJob?.cancel()
+        autoScanTimeoutJob = scope.launch {
+            delay(3_500L)
+            if (autoConnectOnScan && !_state.value.connected && gatt == null && directTarget != null) {
+                autoConnectOnScan = false
+                connect(directTarget)
+                return@launch
+            }
+            delay(9_000L)
+            if (autoConnectOnScan) {
+                autoConnectOnScan = false
+                stopScan()
             }
         }
     }
@@ -140,16 +218,17 @@ class BleGlassManager(
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
         _scannedDevices.value = emptyList()
-        _state.update { it.copy(scanning = true, lastNote = "0324/0424/0425 · YSInfo(47138) 스캔 중...") }
+        _state.update { it.copy(scanning = true, lastNote = "AI 글래스 BLE 스캔 중 (AIMB-G10 / 0324 / YSInfo)...") }
         runCatching {
-            // Use open scan as fallback if device advertises only manufacturer data without service UUID filter
             scanner.startScan(null, settings, scanCallback)
         }.onFailure {
-            scanner.startScan(filters, settings, scanCallback)
+            runCatching { scanner.startScan(filters, settings, scanCallback) }
         }
     }
 
     fun stopScan() {
+        autoConnectOnScan = false
+        autoScanTimeoutJob?.cancel()
         runCatching { adapter?.bluetoothLeScanner?.stopScan(scanCallback) }
         _state.update { it.copy(scanning = false) }
     }
@@ -160,6 +239,7 @@ class BleGlassManager(
         reconnectJob?.cancel()
         lastTargetDevice = device
         acceptor.reset()
+        runCatching { prefs.edit().putString("last_glasses_mac", device.address).apply() }
 
         if (bondClassic && device.bondState == BluetoothDevice.BOND_NONE) {
             runCatching { device.createBond() }
@@ -182,7 +262,7 @@ class BleGlassManager(
         acceptor.reset()
         opusPipeline.reset()
         _state.update {
-            it.copy(connected = false, ready = false, demoMode = false, lastNote = "연결을 해제했습니다.")
+            it.copy(connected = false, writable = false, ready = false, demoMode = false, lastNote = "연결을 해제했습니다.")
         }
     }
 
@@ -216,33 +296,112 @@ class BleGlassManager(
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                _state.update { it.copy(connected = true, lastNote = "GATT 연결됨 — fa00 서비스 탐색 중...") }
+                _state.update { it.copy(connected = true, lastNote = "GATT 연결됨 — BLE 제어 서비스 탐색 중...") }
                 g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 cleanupGatt()
                 acceptor.reset()
-                _state.update { it.copy(connected = false, ready = false) }
+                _state.update { it.copy(connected = false, writable = false, ready = false) }
                 scheduleReconnectIfNeeded()
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) return
-            val service = g.getService(DirectDeviceConfig.SERVICE_UUID) ?: return
-            writeChar = service.getCharacteristic(DirectDeviceConfig.WRITE_CHAR_UUID)
-            notifyChar = service.getCharacteristic(DirectDeviceConfig.NOTIFY_CHAR_UUID)
+
+            // Priority 1: DZZ v1.2.0 (fa00 / ea02 / ea01)
+            var foundWrite: BluetoothGattCharacteristic? = null
+            var foundNotify: BluetoothGattCharacteristic? = null
+            var detectedProtocol = "dzz_0xed"
+
+            g.getService(DirectDeviceConfig.SERVICE_UUID)?.let { svc ->
+                foundWrite = svc.getCharacteristic(DirectDeviceConfig.WRITE_CHAR_UUID)
+                foundNotify = svc.getCharacteristic(DirectDeviceConfig.NOTIFY_CHAR_UUID)
+            }
+
+            // Priority 2: Oudmon / HeyCyan Large Data (de5bf728)
+            if (foundWrite == null) {
+                g.getService(UUID.fromString("de5bf728-d711-4e47-af26-65e3012a5dc7"))?.let { svc ->
+                    foundWrite = svc.getCharacteristic(UUID.fromString("de5bf72a-d711-4e47-af26-65e3012a5dc7"))
+                    foundNotify = svc.getCharacteristic(UUID.fromString("de5bf729-d711-4e47-af26-65e3012a5dc7"))
+                    if (foundWrite != null) detectedProtocol = "oudmon_large"
+                }
+            }
+
+            // Priority 3: QCSDK UART (6e40fff0)
+            if (foundWrite == null) {
+                g.getService(UUID.fromString("6e40fff0-b5a3-f393-e0a9-e50e24dcca9e"))?.let { svc ->
+                    foundWrite = svc.getCharacteristic(UUID.fromString("6e400002-b5a3-f393-e0a9-e50e24dcca9e"))
+                    foundNotify = svc.getCharacteristic(UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e"))
+                    if (foundWrite != null) detectedProtocol = "qcsdk_uart"
+                }
+            }
+
+            // Priority 4: JieLi JL7018 RCSP (0000ae30)
+            if (foundWrite == null) {
+                g.getService(UUID.fromString("0000ae30-0000-1000-8000-00805f9b34fb"))?.let { svc ->
+                    foundWrite = svc.getCharacteristic(UUID.fromString("0000ae01-0000-1000-8000-00805f9b34fb"))
+                    foundNotify = svc.getCharacteristic(UUID.fromString("0000ae02-0000-1000-8000-00805f9b34fb"))
+                    if (foundWrite != null) detectedProtocol = "jieli_rcsp"
+                }
+            }
+
+            // Priority 5: Any custom non-standard service with WRITE + NOTIFY characteristics
+            if (foundWrite == null) {
+                for (svc in g.services.orEmpty()) {
+                    val u = svc.uuid.toString().lowercase()
+                    if (u.startsWith("00001800") || u.startsWith("00001801") || u.startsWith("0000180a")) continue
+                    for (ch in svc.characteristics.orEmpty()) {
+                        val p = ch.properties
+                        val canWrite = (p and (BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0
+                        val canNotify = (p and (BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_INDICATE)) != 0
+                        if (foundWrite == null && canWrite) foundWrite = ch
+                        if (foundNotify == null && canNotify) foundNotify = ch
+                    }
+                    if (foundWrite != null) {
+                        detectedProtocol = when {
+                            u.contains("fa00") -> "dzz_0xed"
+                            u.contains("de5b") -> "oudmon_large"
+                            u.contains("6e40") -> "qcsdk_uart"
+                            u.contains("ae30") -> "jieli_rcsp"
+                            else -> "generic"
+                        }
+                        break
+                    }
+                }
+            }
+
+            writeChar = foundWrite
+            notifyChar = foundNotify
+            val hasWrite = foundWrite != null
+            _state.update {
+                it.copy(
+                    writable = hasWrite,
+                    protocol = detectedProtocol,
+                    ready = hasWrite && detectedProtocol != "dzz_0xed",
+                    lastNote = if (hasWrite) {
+                        "BLE 제어 채널 연결됨 ($detectedProtocol · ${foundWrite?.uuid?.toString()?.take(8)})"
+                    } else {
+                        "BLE 기기 연결됨 — 쓰기 특성을 찾지 못했습니다."
+                    },
+                )
+            }
 
             val nc = notifyChar
-            // DZZ Spec: enable Notify if (properties & 16 == 16), then negotiate MTU
-            if (nc != null && (nc.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) == BluetoothGattCharacteristic.PROPERTY_NOTIFY) {
+            if (nc != null && (nc.properties and (BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_INDICATE)) != 0) {
                 g.setCharacteristicNotification(nc, true)
                 val cccd = nc.getDescriptor(DirectDeviceConfig.CCCD_UUID)
                 if (cccd != null) {
+                    val enableValue = if ((nc.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
+                        BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    } else {
+                        BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                        g.writeDescriptor(cccd, enableValue)
                     } else {
                         @Suppress("DEPRECATION")
-                        cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        cccd.value = enableValue
                         @Suppress("DEPRECATION")
                         g.writeDescriptor(cccd)
                     }
@@ -364,6 +523,40 @@ class BleGlassManager(
             packetCount = packets.size,
             hex = first.bytes.toHexString(),
             summary = summaryOverride ?: "${KeyCommand.nameOf(keyCommand)} (${payload.size}B, ${packets.size} pkt)",
+        )
+        return true
+    }
+
+    suspend fun sendRawBytes(rawBytes: ByteArray, summaryOverride: String? = null): Boolean {
+        if (rawBytes.isEmpty()) return false
+        val g = gatt ?: return false
+        val wc = writeChar ?: return false
+        val writeType =
+            if ((wc.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
+                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            } else {
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.writeCharacteristic(wc, rawBytes, writeType)
+        } else {
+            @Suppress("DEPRECATION")
+            wc.writeType = writeType
+            @Suppress("DEPRECATION")
+            wc.value = rawBytes
+            @Suppress("DEPRECATION")
+            g.writeCharacteristic(wc)
+        }
+        appendLog(
+            direction = "TX",
+            keyCommand = 0,
+            index = 0,
+            flag = 0,
+            crc8 = 0,
+            crcValid = true,
+            packetCount = 1,
+            hex = rawBytes.toHexString(),
+            summary = summaryOverride ?: "RAW BLE (${rawBytes.size}B)",
         )
         return true
     }

@@ -34,7 +34,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * connectedDevice | microphone Foreground Service:
- * Keeps BLE GATT (fa00/ea02/ea01), Opus voice pipeline, and Google Gemini Vision/Voice QA alive.
+ * Keeps BLE GATT (fa00/ea02/ea01), background wake-word standby, Opus voice pipeline, and Google Gemini Vision/Voice QA alive.
  */
 class GeminiGlassService : Service(), TextToSpeech.OnInitListener {
     inner class LocalBinder : Binder() {
@@ -49,6 +49,8 @@ class GeminiGlassService : Service(), TextToSpeech.OnInitListener {
     lateinit var bleManager: BleGlassManager
         private set
     lateinit var wifiSyncClient: WifiMediaSyncClient
+        private set
+    lateinit var wakeWordManager: WakeWordStandbyManager
         private set
 
     private var tts: TextToSpeech? = null
@@ -67,6 +69,7 @@ class GeminiGlassService : Service(), TextToSpeech.OnInitListener {
         opusPipeline = OpusAudioPipeline(this, enableDebugDump = true)
         bleManager = BleGlassManager(this, serviceScope, opusPipeline)
         wifiSyncClient = WifiMediaSyncClient(this, bleManager)
+        wakeWordManager = WakeWordStandbyManager(this)
         tts = runCatching { TextToSpeech(this, this) }.getOrNull()
 
         // Automatically process VisualQA / PhotoRecognition + IntentImageData(4619) via Gemini
@@ -98,6 +101,7 @@ class GeminiGlassService : Service(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
+        runCatching { wakeWordManager.destroy() }
         runCatching { bleManager.disconnect() }
         runCatching { wifiSyncClient.unbindSoftAp() }
         runCatching { tts?.shutdown() }
@@ -133,8 +137,8 @@ class GeminiGlassService : Service(), TextToSpeech.OnInitListener {
             nm.createNotificationChannel(channel)
 
             val notification: Notification = NotificationCompat.Builder(this, channelId)
-                .setContentTitle("Hoyas Direct AI 활성")
-                .setContentText("BLE 0xED 제어 및 음성 파이프라인 준비됨")
+                .setContentTitle("Hoyas Direct AI 대기 중")
+                .setContentText("AI 글래스 연동 · 호출어(하이호·하이찬) 백그라운드 대기")
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                 .setOngoing(true)
                 .build()
@@ -215,31 +219,46 @@ class GeminiGlassService : Service(), TextToSpeech.OnInitListener {
             )
             .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
 
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/${DirectDeviceConfig.DEFAULT_GEMINI_MODEL}:generateContent"
-        val req = Request.Builder()
-            .url(url)
-            .addHeader("x-goog-api-key", apiKey)
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
+        val candidateModels = listOf(
+            DirectDeviceConfig.DEFAULT_GEMINI_MODEL,
+            "gemini-2.5-flash",
+            "gemini-2.0-flash",
+        ).distinct()
 
-        val reply = runCatching {
-            http.newCall(req).execute().use { res ->
-                val textBody = res.body?.string().orEmpty()
-                if (!res.isSuccessful) "Gemini 호출 오류 (HTTP ${res.code})"
-                else {
-                    val json = JSONObject(textBody)
-                    json.optJSONArray("candidates")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("content")
-                        ?.optJSONArray("parts")
-                        ?.optJSONObject(0)
-                        ?.optString("text")
-                        ?.trim()
-                        .orEmpty()
-                        .ifBlank { "응답 텍스트가 비어 있습니다." }
+        var reply = "Gemini API 호출에 실패했습니다."
+        for (modelName in candidateModels) {
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent"
+            val req = Request.Builder()
+                .url(url)
+                .addHeader("x-goog-api-key", apiKey)
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            var retryNext = false
+            reply = runCatching {
+                http.newCall(req).execute().use { res ->
+                    val textBody = res.body?.string().orEmpty()
+                    if (!res.isSuccessful) {
+                        if (res.code == 404) retryNext = true
+                        val errMsg = runCatching { JSONObject(textBody).optJSONObject("error")?.optString("message") }.getOrNull()
+                        "Gemini 호출 오류 ($modelName · HTTP ${res.code})${if (!errMsg.isNullOrBlank()) ": $errMsg" else ""}"
+                    } else {
+                        val json = JSONObject(textBody)
+                        json.optJSONArray("candidates")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("content")
+                            ?.optJSONArray("parts")
+                            ?.optJSONObject(0)
+                            ?.optString("text")
+                            ?.trim()
+                            .orEmpty()
+                            .ifBlank { "응답 텍스트가 비어 있습니다." }
+                    }
                 }
-            }
-        }.getOrElse { "네트워크 오류: ${it.localizedMessage}" }
+            }.getOrElse { "네트워크 오류: ${it.localizedMessage}" }
+
+            if (!retryNext) break
+        }
 
         _lastGeminiReply.value = reply
         if (ttsReady) {
