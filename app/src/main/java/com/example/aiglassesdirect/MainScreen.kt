@@ -11,9 +11,13 @@ import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewAssetLoader
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -158,6 +162,19 @@ fun MainScreen(service: GeminiGlassService?) {
     var customCmd by remember { mutableStateOf("4622") }
     var customHex by remember { mutableStateOf("01 01") }
 
+    val assetLoader = remember(context) {
+        WebViewAssetLoader.Builder()
+            .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(context))
+            .build()
+    }
+    val hasBundledWebApp = remember(context) {
+        runCatching { context.assets.open("index.html").use { true } }.getOrDefault(false)
+    }
+    val entryUrl = remember(hasBundledWebApp) {
+        if (hasBundledWebApp) "https://appassets.androidplatform.net/index.html"
+        else DirectDeviceConfig.DEFAULT_WEB_APP_URL
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -180,7 +197,7 @@ fun MainScreen(service: GeminiGlassService?) {
                     settings.setGeolocationEnabled(true)
                     // Remove "; wv" token and mark as HoyasDirectAIApk so web UI uses Native Android BLE bridge
                     settings.userAgentString =
-                        settings.userAgentString.replace("; wv", "") + " HoyasDirectAIApk/1.5.0"
+                        settings.userAgentString.replace("; wv", "") + " HoyasDirectAIApk/1.6.0"
                     runCatching {
                         CookieManager.getInstance().setAcceptCookie(true)
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
@@ -240,19 +257,76 @@ fun MainScreen(service: GeminiGlassService?) {
                             }
 
                             @JavascriptInterface
-                            fun reloadWeb() {
-                                post { reload() }
+                            fun speakTts(text: String) {
+                                post { service?.speakTts(text) }
                             }
 
                             @JavascriptInterface
-                            fun getAppVersion(): String = "1.5.0"
+                            fun getSavedGeminiApiKey(): String = service?.getGeminiApiKey().orEmpty()
+
+                            @JavascriptInterface
+                            fun saveGeminiApiKey(key: String) {
+                                post { service?.saveGeminiApiKey(key) }
+                            }
+
+                            @JavascriptInterface
+                            fun reloadWeb() {
+                                post { loadUrl(entryUrl) }
+                            }
+
+                            @JavascriptInterface
+                            fun getAppVersion(): String = "1.6.0"
                         },
                         "HoyasNativeAndroid",
                     )
                     webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView,
+                            request: WebResourceRequest,
+                        ): WebResourceResponse? {
+                            val reqUrl = request.url
+                            if (hasBundledWebApp && reqUrl.host == "appassets.androidplatform.net") {
+                                val reqPath = reqUrl.path.orEmpty()
+                                if (!reqPath.startsWith("/api/")) {
+                                    val direct = assetLoader.shouldInterceptRequest(reqUrl)
+                                    if (direct != null && direct.data != null) {
+                                        return direct
+                                    }
+                                    if (!reqPath.contains(".")) {
+                                        return assetLoader.shouldInterceptRequest(
+                                            Uri.parse("https://appassets.androidplatform.net/index.html")
+                                        )
+                                    }
+                                }
+                            }
+                            return super.shouldInterceptRequest(view, request)
+                        }
+
                         override fun onPageFinished(view: WebView?, url: String?) {
                             super.onPageFinished(view, url)
                             pushNativeBleStateToWeb(view)
+                        }
+
+                        override fun onReceivedHttpError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            errorResponse: WebResourceResponse?,
+                        ) {
+                            super.onReceivedHttpError(view, request, errorResponse)
+                            if (request?.isForMainFrame == true && (errorResponse?.statusCode ?: 0) >= 400 && !hasBundledWebApp) {
+                                selectedTab = 1
+                            }
+                        }
+
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?,
+                        ) {
+                            super.onReceivedError(view, request, error)
+                            if (request?.isForMainFrame == true && !hasBundledWebApp) {
+                                selectedTab = 1
+                            }
                         }
                     }
                     webChromeClient = object : WebChromeClient() {
@@ -267,7 +341,7 @@ fun MainScreen(service: GeminiGlassService?) {
                             callback.invoke(origin, true, false)
                         }
                     }
-                    loadUrl(DirectDeviceConfig.DEFAULT_WEB_APP_URL)
+                    loadUrl(entryUrl)
                     webViewRef = this
                 }
             },

@@ -167,6 +167,13 @@ class GeminiGlassService : Service(), TextToSpeech.OnInitListener {
         safePrefs().getString("gemini_api_key", "").orEmpty()
     }.getOrDefault("")
 
+    fun speakTts(text: String) {
+        val clean = text.trim()
+        if (clean.isNotEmpty() && ttsReady) {
+            runCatching { tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "glass_web_tts") }
+        }
+    }
+
     suspend fun askGemini(
         prompt: String,
         imageBytes: ByteArray? = null,

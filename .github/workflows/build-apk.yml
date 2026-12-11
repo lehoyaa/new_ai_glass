@@ -39,12 +39,12 @@ jobs:
       - name: Rename APK Artifact
         run: |
           mkdir -p dist-apk
-          cp app/build/outputs/apk/debug/app-debug.apk dist-apk/Hoyas-Direct-AI-Glasses-v1.5.0.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist-apk/Hoyas-Direct-AI-Glasses-v1.6.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Hoyas-Direct-AI-Glasses-v1.5.0-APK
-          path: dist-apk/Hoyas-Direct-AI-Glasses-v1.5.0.apk
+          name: Hoyas-Direct-AI-Glasses-v1.6.0-APK
+          path: dist-apk/Hoyas-Direct-AI-Glasses-v1.6.0.apk
           if-no-files-found: error
           retention-days: 30
