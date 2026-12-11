@@ -8,6 +8,7 @@ import android.os.Build
 import android.provider.Settings
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
@@ -22,9 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Bluetooth
-import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -79,8 +78,12 @@ fun MainScreen(service: GeminiGlassService?) {
         permLauncher.launch(requiredPermissions)
     }
 
-    BackHandler(enabled = selectedTab == 0 && webViewRef?.canGoBack() == true) {
-        webViewRef?.goBack()
+    BackHandler(enabled = selectedTab == 1 || (selectedTab == 0 && webViewRef?.canGoBack() == true)) {
+        if (selectedTab == 1) {
+            selectedTab = 0
+        } else {
+            webViewRef?.goBack()
+        }
     }
 
     val uiState by (service?.bleManager?.state ?: MutableStateFlow(GlassUiState())).collectAsStateWithLifecycle()
@@ -97,88 +100,91 @@ fun MainScreen(service: GeminiGlassService?) {
     var customCmd by remember { mutableStateOf("4622") }
     var customHex by remember { mutableStateOf("01 01") }
 
-    Scaffold(
-        topBar = {
-            if (selectedTab == 1) {
-                TopAppBar(
-                    title = { Text("Hoyas Direct AI · BLE 제어", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
-                    actions = {
-                        TextButton(onClick = { service?.bleManager?.setDemoMode(!uiState.demoMode) }) {
-                            Text(if (uiState.demoMode) "데모 ON" else "데모 모드")
-                        }
-                    },
-                )
-            }
-        },
-        bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Filled.Language, contentDescription = "AI 워크벤치") },
-                    label = { Text("AI 워크벤치") },
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Filled.Bluetooth, contentDescription = "네이티브 BLE") },
-                    label = { Text("네이티브 BLE 제어") },
-                )
-                if (selectedTab == 0) {
-                    NavigationBarItem(
-                        selected = false,
-                        onClick = { webViewRef?.reload() },
-                        icon = { Icon(Icons.Filled.Refresh, contentDescription = "새로고침") },
-                        label = { Text("새로고침") },
-                    )
-                }
-            }
-        },
-    ) { padding ->
-        if (selectedTab == 0) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-            ) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.databaseEnabled = true
-                            settings.allowFileAccess = true
-                            settings.allowContentAccess = true
-                            settings.mediaPlaybackRequiresUserGesture = false
-                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                            settings.setGeolocationEnabled(true)
-                            // Remove "; wv" token so Google Sign-In works smoothly inside WebView
-                            settings.userAgentString = settings.userAgentString.replace("; wv", "")
-                            runCatching {
-                                CookieManager.getInstance().setAcceptCookie(true)
-                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.White)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+    ) {
+        // Keep full-screen WebView mounted so switching to Native BLE preserves web state
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.databaseEnabled = true
+                    settings.allowFileAccess = true
+                    settings.allowContentAccess = true
+                    settings.mediaPlaybackRequiresUserGesture = false
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    settings.setGeolocationEnabled(true)
+                    // Remove "; wv" token and mark as HoyasDirectAIApk so web UI hides redundant install/ZIP buttons
+                    settings.userAgentString =
+                        settings.userAgentString.replace("; wv", "") + " HoyasDirectAIApk/1.4.0"
+                    runCatching {
+                        CookieManager.getInstance().setAcceptCookie(true)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                    }
+                    addJavascriptInterface(
+                        object {
+                            @JavascriptInterface
+                            fun openNativeBle() {
+                                post { selectedTab = 1 }
                             }
-                            webViewClient = WebViewClient()
-                            webChromeClient = object : WebChromeClient() {
-                                override fun onPermissionRequest(request: PermissionRequest) {
-                                    runCatching { request.grant(request.resources) }
-                                }
 
-                                override fun onGeolocationPermissionsShowPrompt(
-                                    origin: String,
-                                    callback: GeolocationPermissions.Callback,
-                                ) {
-                                    callback.invoke(origin, true, false)
-                                }
+                            @JavascriptInterface
+                            fun reloadWeb() {
+                                post { reload() }
                             }
-                            loadUrl(DirectDeviceConfig.DEFAULT_WEB_APP_URL)
-                            webViewRef = this
+
+                            @JavascriptInterface
+                            fun getAppVersion(): String = "1.4.0"
+                        },
+                        "HoyasNativeAndroid",
+                    )
+                    webViewClient = WebViewClient()
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onPermissionRequest(request: PermissionRequest) {
+                            runCatching { request.grant(request.resources) }
                         }
-                    },
-                )
-            }
-        } else {
+
+                        override fun onGeolocationPermissionsShowPrompt(
+                            origin: String,
+                            callback: GeolocationPermissions.Callback,
+                        ) {
+                            callback.invoke(origin, true, false)
+                        }
+                    }
+                    loadUrl(DirectDeviceConfig.DEFAULT_WEB_APP_URL)
+                    webViewRef = this
+                }
+            },
+        )
+
+        if (selectedTab == 1) {
+            Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                topBar = {
+                    TopAppBar(
+                        navigationIcon = {
+                            IconButton(onClick = { selectedTab = 0 }) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "AI 워크벤치로 돌아가기",
+                                )
+                            }
+                        },
+                        title = { Text("네이티브 BLE 제어 (DZZ v1.2.0)", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+                        actions = {
+                            TextButton(onClick = { service?.bleManager?.setDemoMode(!uiState.demoMode) }) {
+                                Text(if (uiState.demoMode) "데모 ON" else "데모 모드")
+                            }
+                        },
+                    )
+                },
+            ) { padding ->
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
@@ -406,6 +412,7 @@ fun MainScreen(service: GeminiGlassService?) {
                 }
             }
         }
+            }
         }
     }
 }
